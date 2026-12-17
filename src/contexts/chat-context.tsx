@@ -133,6 +133,55 @@ export function ChatProvider({ children }: { children: React.ReactNode; }) {
             readerRef.current = reader;
             const decoder = new TextDecoder();
 
+            // 流式内容缓冲：将高频到达的 content/reasoning 分片累积后批量刷新，
+            // 避免每个分片都触发一次完整的 Markdown 重解析与组件重渲染。
+            let pendingContent = '';
+            let pendingReasoning = '';
+            let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+            const flushStreamBuffer = () => {
+                if (flushTimer) {
+                    clearTimeout(flushTimer);
+                    flushTimer = null;
+                }
+                const contentDelta = pendingContent;
+                const reasoningDelta = pendingReasoning;
+                pendingContent = '';
+                pendingReasoning = '';
+                if (!contentDelta && !reasoningDelta) return;
+
+                updateState(prev => {
+                    const nextContent = prev.currentContent + contentDelta;
+                    const nextReasoning = prev.currentReasoning + reasoningDelta;
+                    const role = reasoningDelta
+                        ? MessageType.ReasonReply
+                        : (prev.currentIsReasoning
+                            ? MessageType.ReasonReply
+                            : (prev.messages.find(m => m.id === prev.currentMessageId)?.role ?? MessageType.Assistant));
+                    return {
+                        currentContent: nextContent,
+                        currentReasoning: nextReasoning,
+                        isStreaming: true,
+                        messages: prev.messages.map(msg =>
+                            msg.id === prev.currentMessageId
+                                ? {
+                                    ...msg,
+                                    content: nextContent,
+                                    thinkingContent: nextReasoning,
+                                    isThinking: nextReasoning.length > 0,
+                                    role
+                                }
+                                : msg
+                        )
+                    };
+                });
+            };
+
+            const scheduleFlush = () => {
+                if (flushTimer) return;
+                flushTimer = setTimeout(flushStreamBuffer, 30);
+            };
+
             try {
                 while (true) {
                     // 检查是否被中止
@@ -174,44 +223,18 @@ export function ChatProvider({ children }: { children: React.ReactNode; }) {
                                 }));
                             } else if (data.type === 'reasoning') {
                                 const chunk = typeof data.chunk === 'string' ? data.chunk : '';
-                                updateState(prev => {
-                                    const nextReasoning = prev.currentReasoning + chunk;
-                                    return {
-                                        currentReasoning: nextReasoning,
-                                        isStreaming: true,
-                                        messages: prev.messages.map(msg =>
-                                            msg.id === prev.currentMessageId
-                                                ? {
-                                                    ...msg,
-                                                    thinkingContent: nextReasoning,
-                                                    isThinking: true,
-                                                    role: MessageType.ReasonReply
-                                                }
-                                                : msg
-                                        )
-                                    };
-                                });
+                                pendingReasoning += chunk;
+                                scheduleFlush();
                             } else if (data.type === 'transition') {
                                 // 不再追加转换消息到 reasoning 内容中
                                 // 转换状态由前端 UI 自动检测（当有 reasoning 内容且开始接收 content 时）
                                 console.log('[ChatContext] Transition from reasoning to content');
                             } else if (data.type === 'content') {
-                                updateState(prev => ({
-                                    currentContent: prev.currentContent + data.chunk,
-                                    isStreaming: true,
-                                    messages: prev.messages.map(msg =>
-                                        msg.id === prev.currentMessageId
-                                            ? {
-                                                ...msg,
-                                                content: prev.currentContent + data.chunk,
-                                                thinkingContent: prev.currentReasoning,
-                                                isThinking: prev.currentReasoning.length > 0,
-                                                role: prev.currentIsReasoning ? MessageType.ReasonReply : msg.role
-                                            }
-                                            : msg
-                                    )
-                                }));
+                                pendingContent += typeof data.chunk === 'string' ? data.chunk : '';
+                                scheduleFlush();
                             } else if (data.type === 'done' || data.done) {
+                                // 先刷新缓冲，确保最后一批分片写入状态
+                                flushStreamBuffer();
                                 updateState(prev => {
                                     // 先保存当前内容，再清空
                                     const finalContent = prev.currentContent;
@@ -320,6 +343,10 @@ export function ChatProvider({ children }: { children: React.ReactNode; }) {
                     }
                 }
             } finally {
+                // 流结束时刷新剩余缓冲，并清理可能仍挂起的定时器
+                if (flushTimer) {
+                    flushStreamBuffer();
+                }
                 // 确保清理 reader
                 if (readerRef.current) {
                     try {

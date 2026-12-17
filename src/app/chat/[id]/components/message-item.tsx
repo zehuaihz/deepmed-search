@@ -6,7 +6,7 @@ import { useTranslate } from '@/contexts/language-context';
 import { IMessage } from '@/types/message';
 import dayjs from 'dayjs';
 import { MessageType } from '@/constants/chat';
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import MarkdownContent from '@/components/extensions/markdown-content';
 import { Button } from '@/components/ui/button';
 import Link from 'next/link';
@@ -1058,4 +1058,6 @@ function renderWithReferences(answer: string) {
     />;
 }
 
-export default ChatMessageItem;
+// 用 React.memo 包裹：流式输出时历史消息的 props 引用稳定，
+// 可跳过重复的 Markdown 解析与重渲染，显著降低渲染开销。
+export default memo(ChatMessageItem);
