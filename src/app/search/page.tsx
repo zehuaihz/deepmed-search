@@ -392,6 +392,15 @@ export default function SearchPage() {
     const router = useRouter();
     const { data: session } = useSession();
     const [searchType, setSearchType] = useState<SearchType>('llm');
+
+    // 允许通过 ?tab=web|llm|kb|pubmed 指定初始标签页（例如首页的 PubMed Search 卡片）。
+    // 在挂载后读取，避免服务端与客户端初始值不一致导致 hydration 不匹配。
+    useEffect(() => {
+        const tab = new URLSearchParams(window.location.search).get('tab');
+        if (tab === 'web' || tab === 'llm' || tab === 'kb' || tab === 'pubmed') {
+            setSearchType(tab);
+        }
+    }, []);
     
     // 用户配置状态
     const [availableSearchEngines, setAvailableSearchEngines] = useState<SearchEngineType[]>([]);

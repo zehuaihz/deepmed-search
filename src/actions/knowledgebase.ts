@@ -3,17 +3,19 @@
 import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { withAuth } from '@/lib/auth-utils';
+import { KB_ACCESS_DENIED, ownedKnowledgeBaseFilter, ownsKnowledgeBase } from '@/lib/authz';
 import { ServerActionResponse } from '@/types/actions';
 import { Prisma } from '@prisma/client'; // 导入 Prisma 类型
 import { IKnowledgeBase, UpdateIKnowledgeBaseBasicParams, UpdateIKnowledgeAdvanceParams } from '@/types/knowledgebase';
 import { APIResponse } from '@/types/api';
 
 /**
- * 获取知识库列表
+ * 获取知识库列表（仅返回当前用户创建的知识库；需要登录）
  */
-export async function getKnowledgeBaseListAction(): Promise<ServerActionResponse<any>> {
+export const getKnowledgeBaseListAction = withAuth(async (session): Promise<ServerActionResponse<any>> => {
     try {
         const kbs = await prisma.knowledgeBase.findMany({
+            where: ownedKnowledgeBaseFilter(session.user.id),
             orderBy: {
                 created_at: 'desc'
             }
@@ -29,7 +31,7 @@ export async function getKnowledgeBaseListAction(): Promise<ServerActionResponse
             error: '获取知识库列表失败'
         };
     }
-}
+});
 
 /**
  * 获取知识库详情
@@ -37,8 +39,9 @@ export async function getKnowledgeBaseListAction(): Promise<ServerActionResponse
  * @returns 知识库详情数据
  */
 export const getKnowledgeBaseDetailAction = withAuth(async (session, id: string) => {
-    const kb = await prisma.knowledgeBase.findUnique({
-        where: { id },
+    // 只能读取当前用户自己的知识库
+    const kb = await prisma.knowledgeBase.findFirst({
+        where: { id, created_by: session.user.id },
         include: {
             documents: true,
             tags: true,
@@ -46,7 +49,7 @@ export const getKnowledgeBaseDetailAction = withAuth(async (session, id: string)
     });
 
     if (!kb) {
-        return { success: false, error: '知识库不存在' };
+        return { success: false, error: KB_ACCESS_DENIED };
     }
 
     return { success: true, data: kb };
@@ -59,11 +62,14 @@ export const getKnowledgeBaseDetailAction = withAuth(async (session, id: string)
  */
 export const getKnowledgeListAction = withAuth(async (session, params?: { page?: number; pageSize?: number; keywords?: string }) => {
     const { page = 1, pageSize = 10, keywords } = params || {};
-    const where = keywords ? {
-        name: {
-            contains: keywords,
-        },
-    } : {};
+    const where: Prisma.KnowledgeBaseWhereInput = {
+        ...ownedKnowledgeBaseFilter(session.user.id), // 仅当前用户的知识库
+        ...(keywords ? {
+            name: {
+                contains: keywords,
+            },
+        } : {}),
+    };
 
     const [total, items] = await Promise.all([
         prisma.knowledgeBase.count({ where }),
@@ -164,28 +170,44 @@ export const updateKnowledgeBaseAction = withAuth(async (
     // 添加 updated_at （虽然 Prisma 会自动处理，但显式设置可以）
     updateData.updated_at = new Date();
 
+    // 只允许修改当前用户自己的知识库
+    const ownerWhere: Prisma.KnowledgeBaseWhereInput = { id, ...ownedKnowledgeBaseFilter(session.user.id) };
 
     // 3. 检查 data 对象是否为空，避免不必要的更新
     if (Object.keys(updateData).length === 1 && updateData.updated_at) { // 只包含 updated_at 时不更新
         // 或者直接返回成功，因为没有实际内容要更新
-        const currentKb = await prisma.knowledgeBase.findUnique({ where: { id } });
+        const currentKb = await prisma.knowledgeBase.findFirst({ where: ownerWhere });
+        if (!currentKb) {
+            return { success: false, error: KB_ACCESS_DENIED };
+        }
         return { success: true, data: currentKb as IKnowledgeBase }; // 返回当前数据
     }
     if (Object.keys(updateData).length === 0) { // 如果完全没有更新字段
-        const currentKb = await prisma.knowledgeBase.findUnique({ where: { id } });
+        const currentKb = await prisma.knowledgeBase.findFirst({ where: ownerWhere });
+        if (!currentKb) {
+            return { success: false, error: KB_ACCESS_DENIED };
+        }
         return { success: true, data: currentKb as IKnowledgeBase };
     }
-    // 4. 使用构建好的 data 对象进行更新
-    const knowledgeBase = await prisma.knowledgeBase.update({
-        where: { id },
+    // 4. 使用构建好的 data 对象进行更新（where 带归属条件，避免改到他人的知识库）
+    const updateResult = await prisma.knowledgeBase.updateMany({
+        where: ownerWhere,
         data: updateData, // 使用动态构建的 data 对象
     });
+    if (updateResult.count === 0) {
+        return { success: false, error: KB_ACCESS_DENIED };
+    }
+    const knowledgeBase = await prisma.knowledgeBase.findUnique({ where: { id } });
 
     revalidatePath('/knowledgebase'); // 可能需要更具体的路径如 /knowledgebase/[id]
     return { success: true, data: serializeBigIntAction(knowledgeBase) as IKnowledgeBase }; // 确保序列化和类型转换
 });
 
 export const deleteKnowledgeBaseAction = withAuth(async (session, id: string) => {
+    // 只能删除当前用户自己的知识库
+    if (!(await ownsKnowledgeBase(id, session.user.id))) {
+        return { success: false, error: KB_ACCESS_DENIED };
+    }
     // 先删 Chunk
     await prisma.chunk.deleteMany({
         where: {
@@ -197,6 +219,15 @@ export const deleteKnowledgeBaseAction = withAuth(async (session, id: string) =>
     // 再删 Document
     await prisma.document.deleteMany({
         where: { knowledgeBaseId: id }
+    });
+    // 删除知识库下的标签（标签外键关联知识库，不删除会导致删除失败）
+    await prisma.tag.deleteMany({
+        where: { knowledgeBaseId: id }
+    });
+    // 解除对话与该知识库的关联（对话保留，只是不再绑定知识库）
+    await prisma.dialog.updateMany({
+        where: { knowledgeBaseId: id },
+        data: { knowledgeBaseId: null }
     });
     // 最后删知识库
     await prisma.knowledgeBase.delete({
@@ -210,12 +241,12 @@ export const getKnowledgeBaseAction = withAuth(async (session, id: string) => {
     // 仅查询知识库本体字段：前端（设置表单、搜索页等）只使用 KB 自身的配置，
     // 从不使用 documents / tags 关联数据。全量 include 会让 payload 随文档数线性膨胀，
     // 是知识库设置页加载慢的直接原因。
-    const knowledgeBase = await prisma.knowledgeBase.findUnique({
-        where: { id },
+    const knowledgeBase = await prisma.knowledgeBase.findFirst({
+        where: { id, created_by: session.user.id },
     });
 
     if (!knowledgeBase) {
-        return { success: false, error: '知识库不存在' };
+        return { success: false, error: KB_ACCESS_DENIED };
     }
 
     return { success: true, data: serializeBigIntAction(knowledgeBase) };
@@ -229,6 +260,7 @@ export const listKnowledgeBasesAction = withAuth(async (session, params?: {
 }) => {
     const { keyword, page = 1, pageSize = 10, tags } = params || {};
     const where: Prisma.KnowledgeBaseWhereInput = {
+        ...ownedKnowledgeBaseFilter(session.user.id), // 仅当前用户创建的知识库
         visible: true // 默认只查询可见的知识库
     };
 
@@ -303,11 +335,11 @@ export const listKnowledgeBasesAction = withAuth(async (session, params?: {
     };
 });
 
-export async function listTagAction(knowledgeBaseId: string) {
-    return withAuth(async (session) => {
+export const listTagAction = withAuth(async (session, knowledgeBaseId: string) => {
         const tags = await prisma.tag.findMany({
             where: {
                 knowledgeBaseId,
+                knowledgeBase: ownedKnowledgeBaseFilter(session.user.id),
             },
             include: {
                 _count: {
@@ -325,17 +357,16 @@ export async function listTagAction(knowledgeBaseId: string) {
             success: true,
             data: tags.map(tag => [tag.name, tag._count.documents] as [string, number]),
         };
-    });
-}
+});
 
-export async function listTagByKnowledgeIdsAction(knowledgeBaseIds: string) {
-    return withAuth(async (session) => {
+export const listTagByKnowledgeIdsAction = withAuth(async (session, knowledgeBaseIds: string) => {
         const ids = knowledgeBaseIds.split(',');
         const tags = await prisma.tag.findMany({
             where: {
                 knowledgeBaseId: {
                     in: ids,
                 },
+                knowledgeBase: ownedKnowledgeBaseFilter(session.user.id),
             },
             include: {
                 _count: {
@@ -353,13 +384,13 @@ export async function listTagByKnowledgeIdsAction(knowledgeBaseIds: string) {
             success: true,
             data: tags.map(tag => [tag.name, tag._count.documents] as [string, number]),
         };
-    });
-}
+});
 
 export const removeTagAction = withAuth(async (session, knowledgeBaseId: string, tagIds: string[]) => {
     await prisma.tag.deleteMany({
         where: {
             knowledgeBaseId,
+            knowledgeBase: ownedKnowledgeBaseFilter(session.user.id),
             id: {
                 in: tagIds,
             },
@@ -371,6 +402,10 @@ export const removeTagAction = withAuth(async (session, knowledgeBaseId: string,
 });
 
 export const renameTagAction = withAuth(async (session, knowledgeBaseId: string, params: { oldName: string; newName: string }) => {
+    // 只能修改当前用户自己知识库下的标签
+    if (!(await ownsKnowledgeBase(knowledgeBaseId, session.user.id))) {
+        return { success: false, error: KB_ACCESS_DENIED };
+    }
     const tag = await prisma.tag.update({
         where: {
             id: params.oldName,
@@ -389,11 +424,11 @@ export const renameTagAction = withAuth(async (session, knowledgeBaseId: string,
  * @param knowledgeBaseId 知识库ID
  * @returns 知识图谱数据
  */
-export async function getKnowledgeGraphAction(knowledgeBaseId: string) {
-    return withAuth(async (session) => {
+export const getKnowledgeGraphAction = withAuth(async (session, knowledgeBaseId: string) => {
         const documents = await prisma.document.findMany({
             where: {
                 knowledgeBaseId,
+                knowledgeBase: ownedKnowledgeBaseFilter(session.user.id),
             },
             select: {
                 id: true,
@@ -425,27 +460,56 @@ export async function getKnowledgeGraphAction(knowledgeBaseId: string) {
                 mind_map: {},
             },
         };
+});
+
+// 不可见知识库（visible = false）只用于开发工具页的上传测试。
+// 知识库按用户隔离，所以“不可见知识库”也只在当前用户自己创建的范围内查找 / 创建，
+// 不再使用全局共享的 created_by = 'system' 记录。
+
+async function findInvisibleKnowledgeBasesOfUser(userId: string) {
+    return prisma.knowledgeBase.findMany({
+        where: {
+            visible: false,
+            created_by: userId,
+        },
+        include: {
+            documents: true,
+        },
+        orderBy: {
+            created_at: 'asc',
+        },
     });
 }
 
-
+async function createInvisibleKnowledgeBaseForUser(userId: string) {
+    return prisma.knowledgeBase.create({
+        data: {
+            name: '不可见测试知识库',
+            description: '这是一个不可见的测试知识库，用于测试知识库可见性功能',
+            visible: false,
+            created_at: new Date(),
+            created_by: userId,
+            updated_at: new Date(),
+            similarity_threshold: 0.7,
+            vector_similarity_weight: 0.5,
+            status: 'active',
+            parser_config: {},
+            doc_num: 0,
+            chunk_num: 0,
+            token_num: 0,
+            operator_permission: 0
+        }
+    });
+}
 
 /**
- * 获取不可见知识库
+ * 获取当前用户的不可见知识库（需要登录）
  * 如果不存在，则创建一个
  * @returns 不可见知识库信息
  */
-export async function getInvisibleKnowledgeBase() {
+export const getInvisibleKnowledgeBase = withAuth(async (session): Promise<ServerActionResponse<any>> => {
     try {
-        // 查找所有不可见的知识库
-        const invisibleKnowledgeBases = await prisma.knowledgeBase.findMany({
-            where: {
-                visible: false
-            },
-            include: {
-                documents: true
-            }
-        });
+        const invisibleKnowledgeBases = await findInvisibleKnowledgeBasesOfUser(session.user.id);
 
         // 如果找到不可见知识库，返回第一个
         if (invisibleKnowledgeBases.length > 0) {
@@ -456,26 +520,8 @@ export async function getInvisibleKnowledgeBase() {
         }
 
         // 如果没有找到不可见知识库，创建一个
-        console.log('没有找到不可见知识库，正在创建一个...');
-
-        const knowledgeBase = await prisma.knowledgeBase.create({
-            data: {
-                name: '不可见测试知识库',
-                description: '这是一个不可见的测试知识库，用于测试知识库可见性功能',
-                visible: false,
-                created_at: new Date(),
-                created_by: 'system',
-                updated_at: new Date(),
-                similarity_threshold: 0.7,
-                vector_similarity_weight: 0.5,
-                status: 'active',
-                parser_config: {},
-                doc_num: 0,
-                chunk_num: 0,
-                token_num: 0,
-                operator_permission: 0
-            }
-        });
+        console.log('当前用户没有不可见知识库，正在创建一个...');
+        const knowledgeBase = await createInvisibleKnowledgeBaseForUser(session.user.id);
 
         return {
             success: true,
@@ -488,22 +534,15 @@ export async function getInvisibleKnowledgeBase() {
             error: error instanceof Error ? error.message : '获取不可见知识库失败'
         };
     }
-}
+});
 
 /**
- * 获取所有不可见知识库
+ * 获取当前用户的所有不可见知识库（需要登录）
  * @returns 所有不可见知识库列表
  */
-export async function getAllInvisibleKnowledgeBases() {
+export const getAllInvisibleKnowledgeBases = withAuth(async (session): Promise<ServerActionResponse<any>> => {
     try {
-        const invisibleKnowledgeBases = await prisma.knowledgeBase.findMany({
-            where: {
-                visible: false
-            },
-            include: {
-                documents: true
-            }
-        });
+        const invisibleKnowledgeBases = await findInvisibleKnowledgeBasesOfUser(session.user.id);
 
         return {
             success: true,
@@ -516,95 +555,20 @@ export async function getAllInvisibleKnowledgeBases() {
             error: error instanceof Error ? error.message : '获取所有不可见知识库失败'
         };
     }
-}
+});
 
 /**
- * 获取不可见知识库
+ * 获取当前用户的不可见知识库（需要登录）
  * 如果不存在，则创建一个
  * @returns 不可见知识库信息
  */
-export async function getInvisibleKnowledgeBaseAction(): Promise<ServerActionResponse<any>> {
-    try {
-        // 查找所有不可见的知识库
-        const invisibleKnowledgeBases = await prisma.knowledgeBase.findMany({
-            where: {
-                visible: false
-            },
-            include: {
-                documents: true
-            }
-        });
-
-        // 如果找到不可见知识库，返回第一个
-        if (invisibleKnowledgeBases.length > 0) {
-            return {
-                success: true,
-                data: invisibleKnowledgeBases[0]
-            };
-        }
-
-        // 如果没有找到不可见知识库，创建一个
-        console.log('没有找到不可见知识库，正在创建一个...');
-
-        const knowledgeBase = await prisma.knowledgeBase.create({
-            data: {
-                name: '不可见测试知识库',
-                description: '这是一个不可见的测试知识库，用于测试知识库可见性功能',
-                visible: false,
-                created_at: new Date(),
-                created_by: 'system',
-                updated_at: new Date(),
-                similarity_threshold: 0.7,
-                vector_similarity_weight: 0.5,
-                status: 'active',
-                parser_config: {},
-                doc_num: 0,
-                chunk_num: 0,
-                token_num: 0,
-                operator_permission: 0
-            }
-        });
-
-        return {
-            success: true,
-            data: knowledgeBase
-        };
-    } catch (error) {
-        console.error('获取不可见知识库失败:', error);
-        return {
-            success: false,
-            error: error instanceof Error ? error.message : '获取不可见知识库失败'
-        };
-    }
-}
+export const getInvisibleKnowledgeBaseAction = getInvisibleKnowledgeBase;
 
 /**
- * 获取所有不可见知识库
+ * 获取当前用户的所有不可见知识库（需要登录）
  * @returns 所有不可见知识库列表
  */
-export async function getAllInvisibleKnowledgeBasesAction(): Promise<ServerActionResponse<any>> {
-    try {
-        const invisibleKnowledgeBases = await prisma.knowledgeBase.findMany({
-            where: {
-                visible: false
-            },
-            include: {
-                documents: true
-            }
-        });
-
-        return {
-            success: true,
-            data: invisibleKnowledgeBases
-        };
-    } catch (error) {
-        console.error('获取所有不可见知识库失败:', error);
-        return {
-            success: false,
-            error: error instanceof Error ? error.message : '获取所有不可见知识库失败'
-        };
-    }
-}
+export const getAllInvisibleKnowledgeBasesAction = getAllInvisibleKnowledgeBases;
 
 interface SimpleKnowledgeBase {
     id: string;

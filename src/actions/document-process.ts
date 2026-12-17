@@ -21,13 +21,19 @@ import {
     reportDocumentComplete
 } from '@/lib/document-tracker';
 import { Readable } from 'stream';
+import { withAuth } from '@/lib/auth-utils';
+import { DOCUMENT_ACCESS_DENIED, getOwnedDocument, requireApiSession } from '@/lib/authz';
+
+// 知识库按用户隔离：文档处理相关的 Server Action 都需要登录，并且只能操作当前用户自己的文档。
+// 队列 Worker 不经过这里（它直接访问数据库），因此不受会话校验影响。
 
 
 /**
  * @deprecated 已废弃 - 请使用 processDocumentAction（队列模式）
  * 直接同步处理文档（仅用于测试，生产环境请使用队列模式）
  */
-export async function processDocumentDirectlyAction(
+export const processDocumentDirectlyAction = withAuth(async (
+    session,
     documentId: string,
     kbId: string,
     options: {
@@ -36,7 +42,7 @@ export async function processDocumentDirectlyAction(
         prompt?: string;
         chunkSize?: number;
     }
-): Promise<ServerActionResponse<any>> {
+): Promise<ServerActionResponse<any>> => {
     // 已废弃：请使用 processDocumentAction 代替
     throw new Error('processDocumentDirectlyAction 已废弃。请使用 processDocumentAction（队列模式）。');
 
@@ -161,24 +167,23 @@ export async function processDocumentDirectlyAction_OLD(
     }
 }
 */  // 原实现结束
-}
+});
 
 // 文档转换的server action
-export async function convertDocumentAction(
+export const convertDocumentAction = withAuth(async (
+    session,
     documentId: string,
     options: {
         model: string;
         maintainFormat: boolean;
         prompt?: string;
     }
-): Promise<ServerActionResponse<any>> {
+): Promise<ServerActionResponse<any>> => {
     const startTime = Date.now();
 
     try {
-        // 获取文档信息
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: {
+        // 获取文档信息（只能处理当前用户自己的文档）
+        const document = await getOwnedDocument(documentId, session.user.id, {
                 id: true,
                 name: true,
                 created_by: true,
@@ -193,13 +198,12 @@ export async function convertDocumentAction(
                         location: true
                     }
                 }
-            }
         });
 
         if (!document) {
             return {
                 success: false,
-                error: '文档不存在'
+                error: DOCUMENT_ACCESS_DENIED
             };
         }
 
@@ -446,11 +450,12 @@ export async function convertDocumentAction(
             error: error.message || '处理文档失败'
         };
     }
-}
+});
 
 
 // 文档分块的server action
-export async function splitDocumentAction(
+export const splitDocumentAction = withAuth(async (
+    session,
     documentId: string,
     pages: Array<{ pageNumber: number; content: string }>,
     options: {
@@ -463,8 +468,13 @@ export async function splitDocumentAction(
         splitByParagraph?: boolean;
         language?: string;
     }
-): Promise<ServerActionResponse<{ chunks: DocumentChunk[]; totalChunks: number }>> {
+): Promise<ServerActionResponse<{ chunks: DocumentChunk[]; totalChunks: number }>> => {
     try {
+        // 只能为当前用户自己的文档分块
+        if (!(await getOwnedDocument(documentId, session.user.id, { id: true }))) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
+        }
+
         logger.info('开始文档分割', {
             documentId,
             pageCount: pages.length
@@ -554,14 +564,15 @@ export async function splitDocumentAction(
             error: error.message || '文档分割失败'
         };
     }
-}
+});
 
 // 文档块索引的server action
-export async function indexDocumentChunksAction(
+export const indexDocumentChunksAction = withAuth(async (
+    session,
     documentId: string,
     kbId: string,
     chunks: DocumentChunk[]
-): Promise<ServerActionResponse<{ indexedCount: number; embeddings?: number[][] }>> {
+): Promise<ServerActionResponse<{ indexedCount: number; embeddings?: number[][] }>> => {
     try {
         logger.info('开始索引文档块', {
             documentId,
@@ -572,6 +583,12 @@ export async function indexDocumentChunksAction(
         if (!kbId) {
             logger.error('indexDocumentChunksAction 收到无效的 kbId', { documentId, receivedKbId: kbId });
             return { success: false, error: `内部错误：传递给索引操作的知识库 ID 无效 (received: ${kbId})` };
+        }
+
+        // 只能把分块写入当前用户自己的文档 / 知识库
+        const ownedDocument = await getOwnedDocument(documentId, session.user.id, { knowledgeBaseId: true });
+        if (!ownedDocument || ownedDocument.knowledgeBaseId !== kbId) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
         }
         // 更新进度（不更新状态，INDEXING 状态只通过 SSE 推送）
         await prisma.document.update({
@@ -712,44 +729,42 @@ export async function indexDocumentChunksAction(
             error: error.message || '索引文档块失败'
         };
     }
-}
+});
 
 // 使用队列处理文档的server action（生产模式，推荐使用）
-export async function processDocumentAction(
+export const processDocumentAction = withAuth(async (
+    session,
     documentId: string,
     options: {
         model: string;
         maintainFormat: boolean;
         prompt?: string;
     }
-): Promise<ServerActionResponse<{ success: boolean; jobId?: string }>> {
+): Promise<ServerActionResponse<{ success: boolean; jobId?: string }>> => {
     try {
         const startTime = Date.now();
 
-        // 获取文档信息
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: {
-                id: true,
-                name: true,
-                created_by: true,
-                knowledgeBaseId: true,
-                processing_status: true,
-                progress: true,
-                uploadFile: {
-                    select: {
-                        id: true,
-                        location: true
-                    }
-                },
-                knowledgeBase: {
-                    select: {
-                        id: true,
-                        language: true,
-                        chunk_size: true,
-                        overlap_size: true,
-                        split_by: true,
-                    }
+        // 获取文档信息（只能处理当前用户自己的文档）
+        const document = await getOwnedDocument(documentId, session.user.id, {
+            id: true,
+            name: true,
+            created_by: true,
+            knowledgeBaseId: true,
+            processing_status: true,
+            progress: true,
+            uploadFile: {
+                select: {
+                    id: true,
+                    location: true
+                }
+            },
+            knowledgeBase: {
+                select: {
+                    id: true,
+                    language: true,
+                    chunk_size: true,
+                    overlap_size: true,
+                    split_by: true,
                 }
             }
         });
@@ -757,7 +772,7 @@ export async function processDocumentAction(
         if (!document) {
             return {
                 success: false,
-                error: '文档不存在'
+                error: DOCUMENT_ACCESS_DENIED
             };
         }
 
@@ -893,10 +908,11 @@ export async function processDocumentAction(
             error: error.message || '处理文档失败'
         };
     }
-}
+});
 
 // 更新文档处理状态的server action
-export async function updateDocumentProcessingStatusAction(
+export const updateDocumentProcessingStatusAction = withAuth(async (
+    session,
     documentId: string,
     status: IDocumentProcessingStatus,
     options?: {
@@ -904,8 +920,13 @@ export async function updateDocumentProcessingStatusAction(
         progressMsg?: string;
         error?: string;
     }
-): Promise<ServerActionResponse<{ success: boolean }>> {
+): Promise<ServerActionResponse<{ success: boolean }>> => {
     try {
+        // 只能更新当前用户自己的文档
+        if (!(await getOwnedDocument(documentId, session.user.id, { id: true }))) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
+        }
+
         const progress = options?.progress ?? 0;
         const progressMsg = options?.progressMsg || '';
 
@@ -968,7 +989,7 @@ export async function updateDocumentProcessingStatusAction(
             error: error.message || '更新文档处理状态失败'
         };
     }
-}
+});
 
 /**
  * 获取文档所属的知识库 ID
@@ -978,17 +999,19 @@ export async function updateDocumentProcessingStatusAction(
 export async function getDocumentKnowledgeBaseIdAction(
     documentId: string
 ): Promise<{ success: boolean; kbId?: string; error?: string }> {
+    const session = await requireApiSession();
+    if (!session?.user?.id) {
+        return { success: false, error: '未登录或用户信息不完整' };
+    }
     if (!documentId) {
         return { success: false, error: '文档 ID 不能为空' };
     }
     try {
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: { knowledgeBaseId: true },
-        });
+        // 只能查询当前用户自己的文档
+        const document = await getOwnedDocument(documentId, session.user.id, { knowledgeBaseId: true });
 
         if (!document) {
-            return { success: false, error: `找不到文档: ${documentId}` };
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
         }
 
         if (document.knowledgeBaseId === null) {
@@ -1007,18 +1030,19 @@ export async function getDocumentKnowledgeBaseIdAction(
  * @param documentId - 文档ID
  * @returns 文档状态信息或错误
  */
-export async function getDocumentStatusAction(documentId: string): Promise<ServerActionResponse<{ processing_status: IDocumentProcessingStatus, progress_msg?: string | null }>> {
+export const getDocumentStatusAction = withAuth(async (
+    session,
+    documentId: string
+): Promise<ServerActionResponse<{ processing_status: IDocumentProcessingStatus, progress_msg?: string | null }>> => {
     try {
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: {
-                processing_status: true,
-                progress_msg: true
-            }
+        // 只能查询当前用户自己的文档
+        const document = await getOwnedDocument(documentId, session.user.id, {
+            processing_status: true,
+            progress_msg: true
         });
 
         if (!document) {
-            return { success: false, error: '文档不存在' };
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
         }
 
         return {
@@ -1032,4 +1056,4 @@ export async function getDocumentStatusAction(documentId: string): Promise<Serve
         console.error(`获取文档 ${documentId} 状态失败:`, error);
         return { success: false, error: '获取文档状态失败' };
     }
-} 
+}); 

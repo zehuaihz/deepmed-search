@@ -3,6 +3,10 @@ import { getMinioClient, ensureBucketExists, DEFAULT_BUCKET, DOCUMENT_TYPES } fr
 import { prisma } from '@/lib/prisma';
 import { ServerActionResponse } from '@/types/actions';
 import { FileUploadStatus } from '@prisma/client';
+import { withAuth } from '@/lib/auth-utils';
+import { FILE_ACCESS_DENIED, ownsUploadFile } from '@/lib/authz';
+
+// 上传 / 删除文件都需要登录；上传记录的创建者为当前登录用户。
 
 /**
  * 文档类型
@@ -31,10 +35,11 @@ export type DocumentType = keyof typeof DOCUMENT_TYPES;
  *                     - KB: 知识库文档，存储在 kb 文件夹下
  * @returns 上传结果
  */
-export async function uploadFileAction(
+export const uploadFileAction = withAuth(async (
+    session,
     file: File,
     documentType: DocumentType = 'UPLOAD'
-): Promise<ServerActionResponse<any>> {
+): Promise<ServerActionResponse<any>> => {
     try {
         const minio = await getMinioClient();
         const bucketName = DEFAULT_BUCKET;
@@ -81,7 +86,7 @@ export async function uploadFileAction(
                 upload_progress: 100,
                 create_date: new Date(),
                 create_time: BigInt(timestamp),
-                created_by: 'system',
+                created_by: session.user.id,
                 parser_config: {},
             }
         });
@@ -104,18 +109,27 @@ export async function uploadFileAction(
             error: '文件上传失败',
         };
     }
-}
+});
 
 /**
  * 删除上传文件
- * 
+ *
  * @param fileId - 要删除的文件ID
  * @returns 删除结果
  */
-export async function deleteUploadFileAction(
+export const deleteUploadFileAction = withAuth(async (
+    session,
     fileId: string
-): Promise<ServerActionResponse<any>> {
+): Promise<ServerActionResponse<any>> => {
     try {
+        // 只能删除当前用户自己上传（或其文档关联）的文件
+        if (!(await ownsUploadFile(fileId, session.user.id))) {
+            return {
+                success: false,
+                error: FILE_ACCESS_DENIED,
+            };
+        }
+
         // 查找文件记录
         const uploadFile = await prisma.uploadFile.findUnique({
             where: { id: fileId }
@@ -163,4 +177,4 @@ export async function deleteUploadFileAction(
             error: error instanceof Error ? error.message : '删除文件失败',
         };
     }
-}
+});

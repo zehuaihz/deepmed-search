@@ -6,18 +6,20 @@ import { revalidatePath } from 'next/cache';
 import logger from '@/utils/logger';
 import { searchSimilarChunks } from '@/lib/milvus/operations';
 import { getEmbedding } from '@/lib/llm-provider';
+import { withAuth } from '@/lib/auth-utils';
+import { CHUNK_ACCESS_DENIED, DOCUMENT_ACCESS_DENIED, KB_ACCESS_DENIED, getOwnedChunk, getOwnedDocument, getOwnedKnowledgeBase } from '@/lib/authz';
+
+// 知识库按用户隔离：分块相关的读取 / 修改 / 检索都先校验资源归属于当前登录用户。
 
 /**
  * 获取文档的所有分块
  * @param documentId - 文档ID
  * @returns 文档信息和分块列表
  */
-export async function getDocumentChunksAction(documentId: string): Promise<ServerActionResponse<any>> {
+export const getDocumentChunksAction = withAuth(async (session, documentId: string): Promise<ServerActionResponse<any>> => {
     try {
-        // 获取文档信息（markdown_url 存储 markdown 的 URL）
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: {
+        // 获取文档信息（markdown_url 存储 markdown 的 URL）；只能访问当前用户自己的文档
+        const document = await getOwnedDocument(documentId, session.user.id, {
                 id: true,
                 name: true,
                 type: true,
@@ -34,13 +36,12 @@ export async function getDocumentChunksAction(documentId: string): Promise<Serve
                 knowledgeBaseId: true,
                 enabled: true,
                 uploadFileId: true,
-            }
         });
 
         if (!document) {
             return {
                 success: false,
-                error: '文档不存在'
+                error: DOCUMENT_ACCESS_DENIED
             };
         }
 
@@ -86,7 +87,7 @@ export async function getDocumentChunksAction(documentId: string): Promise<Serve
             error: error instanceof Error ? error.message : '获取文档分块失败'
         };
     }
-}
+});
 
 /**
  * 切换 Chunk 的可用状态
@@ -94,15 +95,13 @@ export async function getDocumentChunksAction(documentId: string): Promise<Serve
  * @param available - 新的可用状态 (true for 1, false for 0)
  * @returns 更新结果
  */
-export async function toggleChunkAvailabilityAction(chunkId: string, available: boolean): Promise<ServerActionResponse<any>> {
+export const toggleChunkAvailabilityAction = withAuth(async (session, chunkId: string, available: boolean): Promise<ServerActionResponse<any>> => {
     try {
-        const chunk = await prisma.chunk.findUnique({
-            where: { id: chunkId },
-            select: { doc_id: true }
-        });
+        // 只能修改当前用户自己的分块
+        const chunk = await getOwnedChunk(chunkId, session.user.id, { doc_id: true });
 
         if (!chunk) {
-            return { success: false, error: '分块不存在' };
+            return { success: false, error: CHUNK_ACCESS_DENIED };
         }
 
         await prisma.chunk.update({
@@ -122,21 +121,24 @@ export async function toggleChunkAvailabilityAction(chunkId: string, available: 
             error: error instanceof Error ? error.message : '更新失败'
         };
     }
-}
+});
 
 /**
  * 在知识库中搜索分块内容（使用 BM25 + 向量混合搜索）
  * @param kbId - 知识库 ID
  * @param keyword - 搜索关键词
  * @param limit - 返回结果数量上限
+ * @param _userId - 已不再使用：始终以当前登录用户的配置生成向量（保留参数以兼容调用方）
+ * @param model - 嵌入模型
  */
-export async function searchKnowledgeBaseSnippetsAction(
+export const searchKnowledgeBaseSnippetsAction = withAuth(async (
+    session,
     kbId: string,
     keyword: string,
     limit: number = 20,
-    userId?: string, // 添加 userId 参数
-    model?: string // 添加 model 参数
-): Promise<ServerActionResponse<any>> {
+    _userId?: string,
+    model?: string
+): Promise<ServerActionResponse<any>> => {
     try {
         const trimmedKeyword = keyword?.trim();
         if (!kbId || !trimmedKeyword) {
@@ -145,6 +147,14 @@ export async function searchKnowledgeBaseSnippetsAction(
                 error: '知识库 ID 或搜索关键词不能为空'
             };
         }
+
+        // 只能在当前用户自己的知识库中检索
+        if (!(await getOwnedKnowledgeBase(kbId, session.user.id, { id: true }))) {
+            return { success: false, error: KB_ACCESS_DENIED };
+        }
+
+        // 用户身份以会话为准，不信任客户端传入的 userId
+        const userId = session.user.id;
 
         logger.info('[searchKnowledgeBaseSnippetsAction] Starting search', { kbId, keyword: trimmedKeyword, limit, userId: userId || '(system)' });
 
@@ -293,4 +303,4 @@ export async function searchKnowledgeBaseSnippetsAction(
             error: error instanceof Error ? error.message : '搜索分块内容失败'
         };
     }
-}
+});

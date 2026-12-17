@@ -28,7 +28,9 @@ export function SettingsMenu() {
 
     const handleSignOut = async () => {
         await signOut({ redirect: false });
-        router.push('/auth/login');
+        // 登录页位于 /login；/auth/login 路由不存在，会得到 404
+        router.push('/login');
+        router.refresh();
     };
 
     return (

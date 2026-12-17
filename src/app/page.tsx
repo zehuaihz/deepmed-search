@@ -98,7 +98,8 @@ export default function Home() {
                             {
                                 icon: BookOpen,
                                 key: 'pubmedSearch',
-                                href: '/pubmed',
+                                // /pubmed 路由不存在；检索页支持通过 ?tab= 指定初始引擎
+                                href: '/search?tab=pubmed',
                                 color: 'blue'
                             },
                             {

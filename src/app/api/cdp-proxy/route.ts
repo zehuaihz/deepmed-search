@@ -4,11 +4,17 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { requireApiSession, unauthorizedResponse } from '@/lib/authz';
 
 const CDP_API_BASE = process.env.CDP_API_URL || 'http://10.7.4.6:7777';
 
 export async function POST(request: NextRequest) {
   try {
+    // 内部服务的代理只对已登录用户开放
+    if (!(await requireApiSession())) {
+      return unauthorizedResponse();
+    }
+
     const body = await request.json();
     const { endpoint, ...params } = body;
 

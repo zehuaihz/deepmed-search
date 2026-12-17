@@ -6,6 +6,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { addTask } from '@/lib/bullmq/queue-manager';
 import { TaskType } from '@/lib/bullmq/types';
 import { auth } from '@/lib/auth';
+import { ownsTaskPayloadResources } from '@/lib/authz';
 
 export async function POST(req: NextRequest) {
   try {
@@ -37,11 +38,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 将用户ID添加到 payload 中
+    // 将用户ID添加到 payload 中（用户身份以会话为准）
     const taskPayload = {
       ...payload,
       userId: session.user.id,
     };
+
+    // 任务只能引用当前用户自己的文档 / 知识库
+    if (!(await ownsTaskPayloadResources(session.user.id, taskPayload))) {
+      return NextResponse.json(
+        { success: false, error: '文档或知识库不存在或无权访问' },
+        { status: 403 }
+      );
+    }
 
     // 添加任务到队列
     const jobId = await addTask(taskType, taskPayload);

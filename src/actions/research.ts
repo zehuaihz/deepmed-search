@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid'; // 需要安装 uuid: npm install uuid @typ
 import { ServerActionResponse } from '@/types/actions';
 import { addTask } from '@/lib/bullmq/queue-manager'; // Server Actions 直接调用队列管理器
 import { TaskType } from '@/lib/bullmq/types'; // Import TaskType directly
-import { storeTaskPlaceholder, removeTaskPlaceholder, publishError, checkTaskActive } from '@/lib/deep-research/tracker-store';
+import { storeTaskPlaceholder, removeTaskPlaceholder, publishError, checkTaskActive, setTaskOwner } from '@/lib/deep-research/tracker-store';
 // 假设的研究任务处理函数，请确保路径正确
 import { processResearchTask } from '@/lib/deep-research'; // Placeholder import
 import logger from '@/utils/logger';
@@ -56,6 +56,8 @@ export async function startResearchAction(
     try {
         // 2. Store task placeholder in Redis
         await storeTaskPlaceholder(taskId); // Using default TTL
+        // 记录任务归属，供 /api/research/stream 校验订阅者身份
+        await setTaskOwner(taskId, session.user.id);
         logger.info(`[Task ${taskId}] Task placeholder stored in Redis`);
 
         // 3. 触发后台任务 (将实际工作放入队列)

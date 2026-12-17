@@ -132,9 +132,11 @@ const Register = () => {
             });
 
             if (!result.success) {
-                toast.error(t('errors.registerFailed'), {
-                    description: result.error || t('errors.registerFailed'),
-                });
+                // 服务端返回的是英文固定文案；已知原因使用本地化提示
+                const description = result.error === 'User already exists'
+                    ? t('errors.userExists')
+                    : (result.error || t('errors.registerFailed'));
+                toast.error(t('errors.registerFailed'), { description });
                 return;
             }
 
@@ -143,14 +145,22 @@ const Register = () => {
             });
 
             // 注册成功后自动登录
-            const loginResult = await signIn('credentials', {
-                email: values.email.trim(),
-                password: values.password,
-                redirect: false,
-            });
+            // 单独捕获登录异常：账号此时已经创建，若因网络等原因登录请求失败，不应再提示
+            // "注册失败"（用户重试会得到"用户已存在"），而是引导到登录页手动登录。
+            try {
+                const loginResult = await signIn('credentials', {
+                    email: values.email.trim(),
+                    password: values.password,
+                    redirect: false,
+                });
 
-            if (loginResult?.error) {
-                // 登录失败，跳转到登录页面
+                if (loginResult?.error) {
+                    // 登录失败，跳转到登录页面
+                    router.push('/login');
+                    return;
+                }
+            } catch (signInError) {
+                console.error('Auto sign-in after registration failed:', signInError);
                 router.push('/login');
                 return;
             }

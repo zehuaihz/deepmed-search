@@ -7,6 +7,17 @@ import { IDocumentMetaRequestBody } from '@/types/document';
 import { Prisma } from '@prisma/client';
 import { uploadFileAction } from './file-upload';
 import { IDocumentProcessingStatus } from '@/types/enums';
+import { withAuth } from '@/lib/auth-utils';
+import {
+    DOCUMENT_ACCESS_DENIED,
+    KB_ACCESS_DENIED,
+    getOwnedDocument,
+    getOwnedKnowledgeBase,
+    ownedKnowledgeBaseFilter,
+} from '@/lib/authz';
+
+// 知识库按用户隔离：所有文档操作都先校验目标文档 / 知识库归属于当前登录用户，
+// 否则统一返回“不存在或无权访问”。每个 Server Action 都需要登录。
 
 /**
  * 获取文档列表
@@ -16,14 +27,25 @@ import { IDocumentProcessingStatus } from '@/types/enums';
  * @param keywords - 搜索关键词，可选
  * @returns 文档列表和总数
  */
-export async function getDocumentListAction(kbId: string, page: number = 1, pageSize: number = 10, keywords?: string): Promise<ServerActionResponse<any>> {
+export const getDocumentListAction = withAuth(async (
+    session,
+    kbId: string,
+    page: number = 1,
+    pageSize: number = 10,
+    keywords?: string
+): Promise<ServerActionResponse<any>> => {
     try {
+        if (!(await getOwnedKnowledgeBase(kbId, session.user.id, { id: true }))) {
+            return { success: false, error: KB_ACCESS_DENIED };
+        }
+
         // 计算分页偏移量
         const skip = (page - 1) * pageSize;
 
-        // 构建查询条件
+        // 构建查询条件（限定在当前用户的知识库内）
         const where: Prisma.DocumentWhereInput = {
             knowledgeBaseId: kbId,
+            knowledgeBase: ownedKnowledgeBaseFilter(session.user.id),
             ...(keywords ? {
                 name: {
                     contains: keywords,
@@ -119,7 +141,7 @@ export async function getDocumentListAction(kbId: string, page: number = 1, page
             error: error instanceof Error ? error.message : '获取文档列表失败'
         };
     }
-}
+});
 
 /**
  * 修改文档的解析器配置
@@ -128,12 +150,18 @@ export async function getDocumentListAction(kbId: string, page: number = 1, page
  * @param parserConfig - 解析器配置
  * @returns 更新结果
  */
-export async function changeDocumentParserAction(
+export const changeDocumentParserAction = withAuth(async (
+    session,
     documentId: string,
     parserId: string,
     parserConfig: IChangeParserConfigRequestBody
-): Promise<ServerActionResponse<any>> {
+): Promise<ServerActionResponse<any>> => {
     try {
+        // 只能修改当前用户自己的文档
+        if (!(await getOwnedDocument(documentId, session.user.id, { id: true }))) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
+        }
+
         // 更新文档的解析器配置
         await prisma.document.update({
             where: { id: documentId },
@@ -155,7 +183,7 @@ export async function changeDocumentParserAction(
             error: error instanceof Error ? error.message : '修改失败'
         };
     }
-}
+});
 
 /**
  * 重命名文档
@@ -163,8 +191,17 @@ export async function changeDocumentParserAction(
  * @param name - 新名称
  * @returns 重命名结果
  */
-export async function renameDocumentAction(documentId: string, name: string): Promise<ServerActionResponse<any>> {
+export const renameDocumentAction = withAuth(async (
+    session,
+    documentId: string,
+    name: string
+): Promise<ServerActionResponse<any>> => {
     try {
+        // 只能重命名当前用户自己的文档
+        if (!(await getOwnedDocument(documentId, session.user.id, { id: true }))) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
+        }
+
         // 更新文档名称
         await prisma.document.update({
             where: { id: documentId },
@@ -183,7 +220,7 @@ export async function renameDocumentAction(documentId: string, name: string): Pr
             error: error instanceof Error ? error.message : '重命名失败'
         };
     }
-}
+});
 
 /**
  * 设置文档元数据
@@ -191,8 +228,16 @@ export async function renameDocumentAction(documentId: string, name: string): Pr
  * @param meta - 元数据对象
  * @returns 更新结果
  */
-export async function setDocumentMetaAction(params: IDocumentMetaRequestBody): Promise<ServerActionResponse<any>> {
+export const setDocumentMetaAction = withAuth(async (
+    session,
+    params: IDocumentMetaRequestBody
+): Promise<ServerActionResponse<any>> => {
     try {
+        // 只能修改当前用户自己的文档
+        if (!(await getOwnedDocument(params.id, session.user.id, { id: true }))) {
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
+        }
+
         // 解析元数据字符串
         const metaData = JSON.parse(params.meta);
         // 准备更新数据
@@ -221,29 +266,27 @@ export async function setDocumentMetaAction(params: IDocumentMetaRequestBody): P
             error: error instanceof Error ? error.message : '设置失败'
         };
     }
-}
+});
 
 /**
  * 删除文档
  * @param documentId - 文档ID
  * @returns 删除结果
  */
-export async function deleteDocumentAction(documentId: string): Promise<ServerActionResponse<any>> {
+export const deleteDocumentAction = withAuth(async (
+    session,
+    documentId: string
+): Promise<ServerActionResponse<any>> => {
     try {
-        // 获取文档信息
-        const document = await prisma.document.findUnique({
-            where: { id: documentId },
-            select: {
-                id: true,
-                knowledgeBaseId: true,
-                uploadFileId: true
-            }
+        // 获取文档信息（只能删除当前用户自己的文档）
+        const document = await getOwnedDocument(documentId, session.user.id, {
+            id: true,
+            knowledgeBaseId: true,
+            uploadFileId: true
         });
 
-
-
         if (!document) {
-            return { success: false, error: '文档不存在' };
+            return { success: false, error: DOCUMENT_ACCESS_DENIED };
         }
 
         // 保存上传文件ID，以便在删除文档后删除文件
@@ -255,16 +298,14 @@ export async function deleteDocumentAction(documentId: string): Promise<ServerAc
         });
 
         // 更新知识库的文档数量
-        if (document) {
-            await prisma.knowledgeBase.update({
-                where: { id: document?.knowledgeBaseId },
-                data: {
-                    doc_num: {
-                        decrement: 1
-                    }
+        await prisma.knowledgeBase.update({
+            where: { id: document.knowledgeBaseId },
+            data: {
+                doc_num: {
+                    decrement: 1
                 }
-            });
-        }
+            }
+        });
 
         // 删除文档记录
         await prisma.document.delete({
@@ -278,14 +319,12 @@ export async function deleteDocumentAction(documentId: string): Promise<ServerAc
             });
         }
 
-
-
         return { success: true };
     } catch (error) {
         console.error('删除文档失败:', error);
         return { success: false, error: '删除文档失败' };
     }
-}
+});
 
 /**
  * 上传文档到知识库
@@ -293,7 +332,11 @@ export async function deleteDocumentAction(documentId: string): Promise<ServerAc
  * @param files - 要上传的文件数组
  * @returns 上传结果，包含成功和失败的数量
  */
-export async function uploadDocumentAction(kbId: string, files: File[]): Promise<ServerActionResponse<any>> {
+export const uploadDocumentAction = withAuth(async (
+    session,
+    kbId: string,
+    files: File[]
+): Promise<ServerActionResponse<any>> => {
     const results = {
         success_count: 0,
         failed_count: 0,
@@ -302,15 +345,13 @@ export async function uploadDocumentAction(kbId: string, files: File[]): Promise
     };
 
     try {
-        // 检查知识库是否存在
-        const knowledgeBase = await prisma.knowledgeBase.findUnique({
-            where: { id: kbId }
-        });
+        // 检查知识库是否存在且属于当前用户
+        const knowledgeBase = await getOwnedKnowledgeBase(kbId, session.user.id);
 
         if (!knowledgeBase) {
             return {
                 success: false,
-                error: `知识库不存在: ${kbId}`,
+                error: KB_ACCESS_DENIED,
                 data: results
             };
         }
@@ -352,7 +393,7 @@ export async function uploadDocumentAction(kbId: string, files: File[]): Promise
                         create_time: BigInt(Date.now()),
                         update_date: new Date(),
                         update_time: BigInt(Date.now()),
-                        created_by: knowledgeBase.created_by,
+                        created_by: session.user.id,
                         parser_id: knowledgeBase.parser_id || null, // 如果为空则保存为 null，而不是空字符串
                         parser_config: knowledgeBase.parser_config || {},
                         uploadFileId: uploadFile.id
@@ -398,4 +439,4 @@ export async function uploadDocumentAction(kbId: string, files: File[]): Promise
             data: results
         };
     }
-}
+});

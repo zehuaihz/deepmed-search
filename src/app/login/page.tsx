@@ -101,7 +101,12 @@ const Login = () => {
     const [loading, setLoading] = useState(false);
     const [providers, setProviders] = useState<Awaited<ReturnType<typeof getProviders>> | null>(null);
     // const { userInfo, isLoading, isAuthenticated, updateUserInfo, refreshUserInfo } = useUserInfoContext();
-    const callbackUrl = searchParams.get('callbackUrl') || '/knowledgebase';
+    // 只接受站内相对路径作为登录后的跳转目标，否则回退到知识库页。
+    // 防止 /login?callbackUrl=https://evil.example 或 //evil.example 这类开放重定向。
+    const rawCallbackUrl = searchParams.get('callbackUrl');
+    const isSafeCallbackUrl = (url: string | null): url is string =>
+        !!url && url.startsWith('/') && !url.startsWith('//') && !url.startsWith('/\\');
+    const callbackUrl = isSafeCallbackUrl(rawCallbackUrl) ? rawCallbackUrl : '/knowledgebase';
     const { data: session } = useSession();
     
     // 获取可用的 OAuth providers

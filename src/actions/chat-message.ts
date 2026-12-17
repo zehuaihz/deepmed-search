@@ -71,6 +71,18 @@ export const sendChatMessageAction = withAuth(async (
     try {
         console.log('开始发送消息 (非流式):', { dialogId, content, isReason });
 
+        // 只能向当前用户自己的对话中写消息
+        const ownedDialog = await prisma.dialog.findFirst({
+            where: { id: dialogId, userId: session.user.id },
+            select: { id: true },
+        });
+        if (!ownedDialog) {
+            return {
+                success: false,
+                error: '对话不存在或无权访问'
+            };
+        }
+
         // 创建用户消息
         const userMessage = await prisma.message.create({
             data: {

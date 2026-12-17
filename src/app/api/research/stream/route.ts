@@ -5,11 +5,23 @@ import { getTokenTrackerState, getActionTrackerState, getCompletedResult, Tracke
 import type { Redis } from 'ioredis';
 import { TokenUsage } from '@/lib/deep-research/types';
 import { ActionState } from '@/lib/deep-research/utils/action-tracker';
+import { getTaskOwner } from '@/lib/deep-research/tracker-store';
+import { forbiddenResponse, requireApiSession, unauthorizedResponse } from '@/lib/authz';
 
 export async function GET(req: NextRequest) {
     const taskId = req.nextUrl.searchParams.get('taskId');
     if (!taskId) {
         return new NextResponse('Missing taskId parameter', { status: 400 });
+    }
+
+    // 需要登录，且只能订阅当前用户自己发起的研究任务
+    const session = await requireApiSession();
+    if (!session) {
+        return unauthorizedResponse();
+    }
+    const owner = await getTaskOwner(taskId);
+    if (owner !== session.user.id) {
+        return forbiddenResponse('研究任务不存在或无权访问');
     }
 
     // 创建新的 Redis 客户端用于订阅

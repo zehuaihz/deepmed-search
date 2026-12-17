@@ -2,12 +2,14 @@
 
 import { getMinioServerStatus, MinioServerStatus, getPresignedUrl, getMinioClient } from '@/lib/minio';
 import { ServerActionResponse } from '@/types/actions';
+import { withAuth } from '@/lib/auth-utils';
+import { FILE_ACCESS_DENIED, canAccessStoredObject } from '@/lib/authz';
 
 /**
- * 获取 MinIO 服务器状态
+ * 获取 MinIO 服务器状态（需要登录）
  * @returns Promise<ServerActionResponse<MinioServerStatus>> 服务器状态
  */
-export async function getMinioStatusAction(): Promise<ServerActionResponse<MinioServerStatus>> {
+export const getMinioStatusAction = withAuth(async (): Promise<ServerActionResponse<MinioServerStatus>> => {
     try {
         const status = await getMinioServerStatus();
         return {
@@ -22,44 +24,25 @@ export async function getMinioStatusAction(): Promise<ServerActionResponse<Minio
             details: (error as Error).message
         };
     }
-}
+});
+
+// 说明：原先的 removeBucketAction 可以删除整个存储桶（所有用户的文件），且没有任何调用方，
+// 已移除。如需管理存储桶，请通过运维工具而不是对用户开放的接口。
 
 /**
- * 删除存储桶
- * @param bucketName 存储桶名称
- * @returns Promise<ServerActionResponse<void>>
+ * 获取文件访问URL的Server Action（需要登录，且只能获取当前用户自己的文件的链接）
  */
-export async function removeBucketAction(bucketName: string): Promise<ServerActionResponse<void>> {
+export const getFileUrlAction = withAuth(async (
+    session,
+    bucketName: string,
+    objectName: string
+): Promise<ServerActionResponse<string>> => {
     try {
-        const client = await getMinioClient();
-
-        // 先删除存储桶中的所有对象
-        const objectsList = await client.listObjects(bucketName);
-        for await (const obj of objectsList) {
-            await client.removeObject(bucketName, obj.name);
+        // 预签名链接等同于文件访问权限：只允许为当前用户上传的文件、或其文档的解析结果生成
+        if (!(await canAccessStoredObject(bucketName, objectName, session.user.id))) {
+            return { success: false, error: FILE_ACCESS_DENIED };
         }
 
-        // 删除存储桶
-        await client.removeBucket(bucketName);
-
-        return {
-            success: true
-        };
-    } catch (error) {
-        console.error(`删除存储桶 ${bucketName} 失败:`, error);
-        return {
-            success: false,
-            error: `删除存储桶 ${bucketName} 失败`,
-            details: (error as Error).message
-        };
-    }
-}
-
-/**
- * 获取文件访问URL的Server Action
- */
-export async function getFileUrlAction(bucketName: string, objectName: string): Promise<ServerActionResponse<string>> {
-    try {
         const url = await getPresignedUrl({
             bucketName,
             objectName,
@@ -70,4 +53,4 @@ export async function getFileUrlAction(bucketName: string, objectName: string): 
         console.error('获取文件URL失败:', error);
         return { success: false, error: '获取文件URL失败' };
     }
-} 
+});

@@ -4,6 +4,8 @@ import { z } from 'zod';
 // Import the necessary functions
 import { searchSimilarChunks, ChunkSearchResult } from '@/lib/milvus/operations';
 import { getEmbedding } from '@/lib/llm-provider';
+import { withAuth } from '@/lib/auth-utils';
+import { KB_ACCESS_DENIED, getOwnedKnowledgeBase } from '@/lib/authz';
 
 export interface ChunkResult {
     id: string;
@@ -40,14 +42,16 @@ const KbSearchInputSchema = z.object({
 
 /**
  * Server Action to perform knowledge base chunk search using embeddings and pgvector.
+ * 需要登录，并且只能在当前用户自己的知识库中检索。
  * @param query The search query string.
  * @param options Optional parameters including topK and kbId.
  * @returns An object containing success status and data (ChunkResult[]) or error message.
  */
-export async function performKbSearchAction(
+export const performKbSearchAction = withAuth(async (
+    session,
     query: string,
-    options?: KbSearchOptions & { userId?: string } // 添加 userId 参数
-): Promise<{ success: boolean; data?: ChunkResult[]; error?: string }> {
+    options?: KbSearchOptions & { userId?: string } // userId 参数已不再使用，保留以兼容调用方
+): Promise<{ success: boolean; data?: ChunkResult[]; error?: string }> => {
     try {
         // Validate input, including kbId and mode
         const validation = KbSearchInputSchema.safeParse({ query, ...options });
@@ -58,7 +62,14 @@ export async function performKbSearchAction(
         }
 
         const { query: validatedQuery, topK, kbId, mode } = validation.data;
-        const userId = options?.userId;
+
+        // 只能在当前用户自己的知识库中检索
+        if (!(await getOwnedKnowledgeBase(kbId, session.user.id, { id: true }))) {
+            return { success: false, error: KB_ACCESS_DENIED };
+        }
+
+        // 用户身份以会话为准，不信任客户端传入的 userId
+        const userId = session.user.id;
 
         console.log(`[KB Action] Performing search for query: "${validatedQuery}" in KB ID: ${kbId} with topK: ${topK}, mode: ${mode}, userId: ${userId || '(system)'}`);
 
@@ -121,4 +132,4 @@ export async function performKbSearchAction(
             error: "An unexpected error occurred during knowledge base search."
         };
     }
-}
+});

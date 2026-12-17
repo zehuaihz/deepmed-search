@@ -6,6 +6,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { subscribeDocumentProgress, type DocumentProgressEvent } from '@/lib/document-tracker';
 import logger from '@/utils/logger';
+import { DOCUMENT_ACCESS_DENIED, forbiddenResponse, getOwnedDocument, requireApiSession, unauthorizedResponse } from '@/lib/authz';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -22,6 +23,16 @@ export async function GET(
             { error: '缺少 documentId 参数' },
             { status: 400 }
         );
+    }
+
+    // 需要登录，且只能订阅当前用户自己文档的处理进度
+    const session = await requireApiSession();
+    if (!session) {
+        return unauthorizedResponse();
+    }
+    const owned = await getOwnedDocument(documentId, session.user.id, { id: true });
+    if (!owned) {
+        return forbiddenResponse(DOCUMENT_ACCESS_DENIED);
     }
 
     logger.info('[Document Progress SSE] 新的订阅请求', {

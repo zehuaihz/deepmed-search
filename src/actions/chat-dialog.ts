@@ -2,6 +2,7 @@
 
 import { prisma } from '@/lib/prisma';
 import { withAuth } from '@/lib/auth-utils';
+import { KB_ACCESS_DENIED } from '@/lib/authz';
 import { APIResponse } from '@/types/api';
 
 /**
@@ -69,19 +70,21 @@ export const createChatDialogAction = withAuth(async (session, data: {
             };
         }
 
-        // 如果提供了 knowledgeBaseId，验证知识库是否存在
+        // 如果提供了 knowledgeBaseId，验证知识库存在且属于当前用户
+        // （对话会基于该知识库检索内容，不能关联到其他用户的知识库）
         if (data.knowledgeBaseId) {
-            const knowledgeBase = await prisma.knowledgeBase.findUnique({
+            const knowledgeBase = await prisma.knowledgeBase.findFirst({
                 where: {
-                    id: data.knowledgeBaseId
+                    id: data.knowledgeBaseId,
+                    created_by: session.user.id
                 }
             });
 
             if (!knowledgeBase) {
-                console.error('Knowledge base not found:', data.knowledgeBaseId);
+                console.error('Knowledge base not found or not owned by user:', data.knowledgeBaseId);
                 return {
                     success: false,
-                    error: '知识库不存在'
+                    error: KB_ACCESS_DENIED
                 };
             }
         }

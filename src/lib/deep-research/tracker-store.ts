@@ -58,6 +58,41 @@ export async function removeTaskPlaceholder(taskId: string): Promise<void> {
     }
 }
 
+// --- Task owner (used to authorize SSE subscriptions) ---
+
+const TASK_OWNER_SUFFIX = ':owner';
+
+/**
+ * 记录研究任务归属的用户。订阅任务事件流（/api/research/stream）时据此校验，
+ * 保证用户只能订阅自己发起的任务。
+ * @param taskId The unique ID of the task.
+ * @param userId The user who started the task.
+ * @param ttlSeconds Time-to-live in seconds; aligned with the task placeholder.
+ */
+export async function setTaskOwner(taskId: string, userId: string, ttlSeconds: number = DEFAULT_TASK_TTL_SECONDS): Promise<void> {
+    const redis = getRedisClient();
+    const key = `${TASK_ACTIVE_PREFIX}${taskId}${TASK_OWNER_SUFFIX}`;
+    try {
+        await redis.set(key, userId, 'EX', ttlSeconds);
+    } catch (error) {
+        console.error(`[TrackerStore] Error storing owner for task ${taskId}:`, error);
+    }
+}
+
+/**
+ * 读取研究任务归属的用户 ID；不存在或读取失败时返回 null。
+ */
+export async function getTaskOwner(taskId: string): Promise<string | null> {
+    const redis = getRedisClient();
+    const key = `${TASK_ACTIVE_PREFIX}${taskId}${TASK_OWNER_SUFFIX}`;
+    try {
+        return await redis.get(key);
+    } catch (error) {
+        console.error(`[TrackerStore] Error reading owner for task ${taskId}:`, error);
+        return null;
+    }
+}
+
 // --- Pub/Sub Functions --- (Used by the Worker)
 
 export interface TrackerEvent {

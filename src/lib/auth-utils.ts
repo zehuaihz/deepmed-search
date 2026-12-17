@@ -16,7 +16,8 @@ export function withAuth<T = any, P extends any[] = any[]>(
             if (!session?.user?.email || !session?.user?.id) {
                 return { success: false, error: '未登录或用户信息不完整' };
             }
-            return handler(session, ...args);
+            // 必须在 try 内 await：处理器是异步函数，直接 return 会让其中的异常绕过下面的 catch
+            return await handler(session, ...args);
         } catch (error) {
             console.error('服务器动作执行失败:', error);
             return {
