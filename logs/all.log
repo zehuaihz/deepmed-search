@@ -5,3 +5,4 @@
 2025-11-09 12:32:45:3245 [32minfo[39m: [32m[KB Maintenance] Starting vector resync[39m
 2025-11-09 12:33:04:334 [32minfo[39m: [32m[KB Maintenance] Starting vector resync[39m
 2025-11-10 21:51:56:5156 [32minfo[39m: [32m[ProviderFactory] Creating new provider: deepseek[39m
+2026-11-24 22:07:46:746 [31merror[39m: [31m初始化 MinIO 失败: getaddrinfo ENOTFOUND deepmed-minio[39m

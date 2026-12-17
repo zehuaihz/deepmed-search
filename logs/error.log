@@ -1,1 +1,2 @@
 2025-05-05 19:48:36:4836 [31merror[39m: [31m错误: LLM_PROVIDER 是 'openai' 但 OPENAI_API_KEY 未设置。[39m
+2026-11-24 22:07:46:746 [31merror[39m: [31m初始化 MinIO 失败: getaddrinfo ENOTFOUND deepmed-minio[39m
